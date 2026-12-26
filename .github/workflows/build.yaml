@@ -36,9 +36,11 @@ jobs:
     steps:
       - name: Create release
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || \
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes \
-          "Chess engines: Stockfish $STOCKFISH_REF, lc0 $LC0_REF, Reckless $RECKLESS_REF, Fairy-Stockfish ($FAIRY_TAG binaries; other platforms built from ${FAIRY_SHA:0:7}). All are GPL-3.0; sources are in the upstream repositories at these refs."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes \
+            "Chess engines: Stockfish $STOCKFISH_REF, lc0 $LC0_REF, Reckless $RECKLESS_REF, Fairy-Stockfish ($FAIRY_TAG binaries; other platforms built from ${FAIRY_SHA:0:7}). All are GPL-3.0; sources are in the upstream repositories at these refs."
+          fi
+          gh release edit "$TAG" --draft=false
 
   # ---------------------------------------------------------------------------
   # Everything upstream already ships
