@@ -1,0 +1,380 @@
+name: Build engines
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+
+  STOCKFISH_REF: sf_19
+  LC0_REF: v0.32.1
+  LC0_NET: t1-256x10-distilled-swa-2432500.pb.gz
+  LC0_NET_URL: https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz
+  LC0_NET_SHA256: bc27a6cae8ad36f2b9a80a6ad9dabb0d6fda25b1e7f481a79bc359e14f563406
+  RECKLESS_REF: v0.9.0
+  # Upstream binaries come from this tag. Platforms without one are built from FAIRY_SHA.
+  FAIRY_TAG: fairy_sf_14_0_1_xq
+  FAIRY_SHA: 4779441312a5ddfbee5e340ce46a6b95d23cd421
+  # Arm's experimental native GCC for Windows ARM64 (weekly build, pinned)
+  ARM_GCC_DATE: "2026.12.19"
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create release
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || \
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes \
+          "Chess engines: Stockfish $STOCKFISH_REF, lc0 $LC0_REF, Reckless $RECKLESS_REF, Fairy-Stockfish ($FAIRY_TAG binaries; other platforms built from ${FAIRY_SHA:0:7}). All are GPL-3.0; sources are in the upstream repositories at these refs."
+
+  # ---------------------------------------------------------------------------
+  # Everything upstream already ships
+  # ---------------------------------------------------------------------------
+  prebuilt:
+    needs: release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Stockfish (all six platforms)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          base="https://github.com/official-stockfish/Stockfish/releases/download/$STOCKFISH_REF"
+          get() { curl -fsSL --retry 3 "$base/$1" -o "out/stockfish-$STOCKFISH_REF-$2"; }
+          get stockfish-linux-x86-64-universal.tar.gz linux-x86_64.tar.gz
+          get stockfish-linux-arm64-universal.tar.gz  linux-arm64.tar.gz
+          get stockfish-macos-universal.tar.gz        macos-universal.tar.gz
+          get stockfish-windows-x86-64-universal.zip  windows-x86_64.zip
+          get stockfish-windows-arm64-universal.zip   windows-arm64.zip
+
+      - name: Reckless (Linux x64, Windows x64, macOS arm64)
+        run: |
+          set -euo pipefail
+          base="https://github.com/codedeliveryservice/Reckless/releases/download/$RECKLESS_REF"
+          curl -fsSL "https://raw.githubusercontent.com/codedeliveryservice/Reckless/$RECKLESS_REF/LICENSE" -o LICENSE.reckless
+          pack() { # asset platform binary-name
+            rm -rf s && mkdir s && cp LICENSE.reckless s/LICENSE
+            curl -fsSL --retry 3 "$base/$1" -o "s/$3" && chmod +x "s/$3"
+            if [[ $3 == *.exe ]]; then (cd s && zip -q "../out/reckless-$RECKLESS_REF-$2.zip" *)
+            else tar -C s -czf "out/reckless-$RECKLESS_REF-$2.tar.gz" .; fi
+          }
+          for v in generic avx2 avx512; do
+            pack "reckless-linux-$v" "linux-x86_64-$v" reckless
+            pack "reckless-windows-$v.exe" "windows-x86_64-$v" reckless.exe
+          done
+          pack reckless-macos macos-arm64 reckless
+
+      - name: Fairy-Stockfish (Linux x64, Windows x64)
+        run: |
+          set -euo pipefail
+          base="https://github.com/fairy-stockfish/Fairy-Stockfish/releases/download/$FAIRY_TAG"
+          curl -fsSL "https://raw.githubusercontent.com/fairy-stockfish/Fairy-Stockfish/$FAIRY_TAG/Copying.txt" -o LICENSE.fairy
+          for v in x86-64 x86-64-bmi2 x86-64-modern; do
+            rm -rf s && mkdir s && cp LICENSE.fairy s/LICENSE
+            curl -fsSL --retry 3 "$base/fairy-stockfish-largeboard_$v" -o s/fairy-stockfish
+            chmod +x s/fairy-stockfish
+            tar -C s -czf "out/fairy-stockfish-14.0.1-linux-${v/x86-64/x86_64}.tar.gz" .
+            rm s/fairy-stockfish
+            curl -fsSL --retry 3 "$base/fairy-stockfish-largeboard_$v.exe" -o s/fairy-stockfish.exe
+            (cd s && zip -q "../out/fairy-stockfish-14.0.1-windows-${v/x86-64/x86_64}.zip" *)
+          done
+
+      - name: lc0 (Windows x64 CPU and CUDA 12)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 "$LC0_NET_URL" -o "$LC0_NET"
+          echo "$LC0_NET_SHA256  $LC0_NET" | sha256sum -c -
+          base="https://github.com/LeelaChessZero/lc0/releases/download/$LC0_REF"
+          add() { # asset variant
+            f="out/lc0-$LC0_REF-windows-x86_64-$2.zip"
+            curl -fsSL --retry 3 "$base/lc0-$LC0_REF-windows-$1.zip" -o "$f"
+            zip -q -j -0 "$f" "$LC0_NET"
+          }
+          add cpu-dnnl cpu
+          add gpu-nvidia-cuda12 cuda12              # includes the CUDA DLLs
+          add gpu-nvidia-cuda12-nodll cuda12-nodll  # user supplies the CUDA DLLs
+
+      - name: Upload
+        run: gh release upload "$TAG" out/* --clobber
+
+  # ---------------------------------------------------------------------------
+  # Linux: lc0 CPU + CUDA 12 (both arches), Fairy and Reckless (arm64 only)
+  # ---------------------------------------------------------------------------
+  linux:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config meson ninja-build zlib1g-dev clang libclang-dev
+          mkdir -p out
+
+      - name: lc0 CPU
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "$LC0_REF" --recurse-submodules https://github.com/LeelaChessZero/lc0.git lc0
+          curl -fsSL --retry 3 "$LC0_NET_URL" -o "$LC0_NET"
+          echo "$LC0_NET_SHA256  $LC0_NET" | sha256sum -c -
+          cd lc0
+          CC=gcc CXX=g++ meson setup build-cpu --buildtype=release \
+            -Dgtest=false -Dopenblas=false -Dplain_cuda=false -Dnative_arch=false
+          ninja -C build-cpu
+          build-cpu/lc0 --help >/dev/null
+          mkdir s && cp build-cpu/lc0 COPYING "../$LC0_NET" s/
+          tar -C s -czf "../out/lc0-$LC0_REF-linux-${{ matrix.arch }}-cpu.tar.gz" .
+
+      - name: CUDA 12 toolkit
+        run: |
+          set -euxo pipefail
+          if [ "${{ matrix.arch }}" = "arm64" ]; then p=sbsa; else p=x86_64; fi
+          wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/$p/cuda-keyring_1.1-1_all.deb" -O /tmp/k.deb
+          sudo dpkg -i /tmp/k.deb
+          sudo apt-get update
+          sudo apt-get install -y cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6
+          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/usr/local/cuda-12.6/lib64" >> "$GITHUB_ENV"
+
+      - name: lc0 GPU (CUDA 12)
+        run: |
+          set -euxo pipefail
+          cd lc0
+          CC=gcc CXX=g++ meson setup build-cuda --buildtype=release \
+            -Dgtest=false -Dopenblas=false -Dnative_arch=false -Dnative_cuda=false -Dopencl=false \
+            -Dcudnn_libdirs=/usr/local/cuda-12.6/lib64 \
+            -Dcudnn_include=/usr/local/cuda-12.6/include
+          ninja -C build-cuda
+          ldd build-cuda/lc0 | grep -q libcublas   # fail if CUDA was silently left out
+          rm -rf s && mkdir s && cp build-cuda/lc0 COPYING "../$LC0_NET" s/
+          tar -C s -czf "../out/lc0-$LC0_REF-linux-${{ matrix.arch }}-cuda12.tar.gz" .
+
+      - name: Fairy-Stockfish (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euxo pipefail
+          git init -q fairy && cd fairy
+          git fetch --depth 1 https://github.com/fairy-stockfish/Fairy-Stockfish.git "$FAIRY_SHA"
+          git checkout -q FETCH_HEAD
+          # the flag is "largeboards" (plural); "largeboard=yes" is silently ignored
+          make -C src -j"$(nproc)" build ARCH=armv8 largeboards=yes
+          printf 'uci\nquit\n' | src/stockfish | grep uciok
+          mkdir s && cp src/stockfish s/fairy-stockfish && cp Copying.txt s/LICENSE
+          tar -C s -czf "../out/fairy-stockfish-${FAIRY_SHA:0:7}-linux-arm64.tar.gz" .
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.arch == 'arm64'
+        with:
+          components: llvm-tools
+
+      - name: Reckless (arm64, PGO)
+        if: matrix.arch == 'arm64'
+        env:
+          RUSTFLAGS: "-C target-cpu=generic"   # upstream config defaults to the build machine's CPU
+        run: |
+          set -euxo pipefail
+          cargo install cargo-pgo --locked
+          git clone --depth 1 --branch "$RECKLESS_REF" https://github.com/codedeliveryservice/Reckless.git reckless
+          cd reckless
+          cargo pgo run -- bench
+          cargo pgo optimize
+          bin=target/aarch64-unknown-linux-gnu/release/reckless
+          printf 'uci\nquit\n' | $bin | grep uciok
+          mkdir s && cp $bin LICENSE s/
+          tar -C s -czf "../out/reckless-$RECKLESS_REF-linux-arm64.tar.gz" .
+
+      - name: Upload
+        run: gh release upload "$TAG" out/* --clobber
+
+  # ---------------------------------------------------------------------------
+  # macOS: lc0 CPU + Metal, Fairy (both arches), Reckless (Intel only)
+  # ---------------------------------------------------------------------------
+  macos:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            fairy_arch: apple-silicon
+          - runner: macos-15-intel
+            arch: x86_64
+            fairy_arch: x86-64-modern
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Dependencies
+        run: |
+          brew install meson ninja
+          mkdir -p out
+
+      - name: lc0 CPU and Metal
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch "$LC0_REF" --recurse-submodules https://github.com/LeelaChessZero/lc0.git lc0
+          curl -fsSL --retry 3 "$LC0_NET_URL" -o "$LC0_NET"
+          echo "$LC0_NET_SHA256  $LC0_NET" | shasum -a 256 -c -
+          cd lc0
+          for v in cpu:disabled metal:enabled; do
+            name=${v%:*}
+            meson setup "build-$name" --buildtype=release -Dmetal=${v#*:} \
+              -Dgtest=false -Dopenblas=false -Dplain_cuda=false -Dopencl=false -Dnative_arch=false
+            ninja -C "build-$name"
+            "build-$name/lc0" --help >/dev/null
+            rm -rf s && mkdir s && cp "build-$name/lc0" COPYING "../$LC0_NET" s/
+            tar -C s -czf "../out/lc0-$LC0_REF-macos-${{ matrix.arch }}-$name.tar.gz" .
+          done
+
+      - name: Fairy-Stockfish
+        run: |
+          set -euxo pipefail
+          git init -q fairy && cd fairy
+          git fetch --depth 1 https://github.com/fairy-stockfish/Fairy-Stockfish.git "$FAIRY_SHA"
+          git checkout -q FETCH_HEAD
+          make -C src -j"$(sysctl -n hw.ncpu)" build ARCH=${{ matrix.fairy_arch }} largeboards=yes
+          printf 'uci\nquit\n' | src/stockfish | grep uciok
+          mkdir s && cp src/stockfish s/fairy-stockfish && cp Copying.txt s/LICENSE
+          tar -C s -czf "../out/fairy-stockfish-${FAIRY_SHA:0:7}-macos-${{ matrix.arch }}.tar.gz" .
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.arch == 'x86_64'
+        with:
+          components: llvm-tools
+
+      - name: Reckless (Intel, AVX2, PGO)
+        if: matrix.arch == 'x86_64'
+        env:
+          # without AVX2 Reckless falls back to scalar NNUE, which is very slow
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: |
+          set -euxo pipefail
+          cargo install cargo-pgo --locked
+          git clone --depth 1 --branch "$RECKLESS_REF" https://github.com/codedeliveryservice/Reckless.git reckless
+          cd reckless
+          cargo pgo run -- bench
+          cargo pgo optimize
+          bin=target/x86_64-apple-darwin/release/reckless
+          printf 'uci\nquit\n' | $bin | grep uciok
+          mkdir s && cp $bin LICENSE s/
+          tar -C s -czf "../out/reckless-$RECKLESS_REF-macos-x86_64-avx2.tar.gz" .
+
+      - name: Upload
+        run: gh release upload "$TAG" out/* --clobber
+
+  # ---------------------------------------------------------------------------
+  # Windows ARM64, no MSVC compiler.
+  # lc0 and Fairy: GCC. Reckless: rustc (LLVM) with the MinGW "gnullvm" target.
+  # No lc0 GPU build here: CUDA 12 has no Windows ARM64 toolkit.
+  # ---------------------------------------------------------------------------
+  windows-arm64:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [lc0, fairy, reckless]
+    runs-on: windows-11-arm
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: true
+          install: >-
+            git make
+            mingw-w64-clang-aarch64-meson
+            mingw-w64-clang-aarch64-ninja
+            mingw-w64-clang-aarch64-rust
+            mingw-w64-clang-aarch64-clang
+
+      - name: Download Arm GCC
+        if: matrix.engine != 'reckless'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 -o armgcc.zip \
+            "https://github.com/arm/gnu-toolchain-for-windows-on-arm64/releases/download/v$ARM_GCC_DATE/aarch64-w64-mingw32-$ARM_GCC_DATE.zip"
+          7z x -y -oarmgcc armgcc.zip >/dev/null
+          armgcc/bin/g++.exe --version
+
+      - name: Build lc0 CPU (GCC)
+        if: matrix.engine == 'lc0'
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          G=$(cygpath -m "$PWD/armgcc/bin")
+          export PATH="$(cygpath -u "$G"):$PATH"
+          printf "[binaries]\nc='$G/gcc.exe'\ncpp='$G/g++.exe'\nar='$G/gcc-ar.exe'\nstrip='$G/strip.exe'\nwindres='$G/windres.exe'\npkg-config='false'\ncmake='false'\n" > gcc.ini
+          git clone --depth 1 --branch "$LC0_REF" --recurse-submodules https://github.com/LeelaChessZero/lc0.git lc0
+          cd lc0
+          meson setup build --native-file ../gcc.ini --buildtype=release \
+            -Dgtest=false -Dnative_arch=false -Dpopcnt=false -Df16c=false -Dpext=false \
+            -Dispc=false -Dopenblas=false -Dplain_cuda=false -Dopencl=false -Donnx=false \
+            -Db_lto=false -Dc_link_args=-static -Dcpp_link_args=-static
+          ninja -C build
+          build/lc0.exe --help >/dev/null
+          curl -fsSL --retry 3 "$LC0_NET_URL" -o "$LC0_NET"
+          echo "$LC0_NET_SHA256  $LC0_NET" | sha256sum -c -
+          mkdir -p ../s && cp build/lc0.exe COPYING "$LC0_NET" ../s/
+          echo "NAME=lc0-$LC0_REF-windows-arm64-cpu" >> "$(cygpath -u "$GITHUB_ENV")"
+
+      - name: Build Fairy-Stockfish (GCC)
+        if: matrix.engine == 'fairy'
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          export PATH="$PWD/armgcc/bin:$PATH"
+          git init -q fairy && cd fairy
+          git config core.autocrlf false
+          git fetch --depth 1 https://github.com/fairy-stockfish/Fairy-Stockfish.git "$FAIRY_SHA"
+          git checkout -q FETCH_HEAD
+          # _mm_malloc is x86-only: use the MinGW equivalents
+          sed -i -e 's/return _mm_malloc(size, alignment);/return _aligned_malloc(size, alignment);/' \
+                 -e 's/_mm_free(ptr);/_aligned_free(ptr);/' src/misc.cpp
+          make -C src -j"$(nproc)" build ARCH=armv8 COMP=mingw CXX=g++ KERNEL=MINGW64_NT \
+            largeboards=yes EXTRACXXFLAGS="-include iterator" EXTRALDFLAGS="-static -lpthread"
+          printf 'uci\nquit\n' | src/stockfish.exe | grep uciok
+          mkdir -p ../s && cp src/stockfish.exe ../s/fairy-stockfish.exe && cp Copying.txt ../s/LICENSE
+          echo "NAME=fairy-stockfish-${FAIRY_SHA:0:7}-windows-arm64" >> "$(cygpath -u "$GITHUB_ENV")"
+
+      - name: Build Reckless
+        if: matrix.engine == 'reckless'
+        shell: msys2 {0}
+        env:
+          RUSTFLAGS: "-C target-cpu=generic -C target-feature=+crt-static"
+        run: |
+          set -euxo pipefail
+          export LIBCLANG_PATH="$(cygpath -m /clangarm64/bin)"
+          git clone --depth 1 --branch "$RECKLESS_REF" https://github.com/codedeliveryservice/Reckless.git reckless
+          cd reckless
+          rustc -vV | grep 'host: aarch64-pc-windows-gnullvm'
+          cargo build --release
+          printf 'uci\nquit\n' | target/release/reckless.exe | grep uciok
+          mkdir -p ../s && cp target/release/reckless.exe LICENSE ../s/
+          echo "NAME=reckless-$RECKLESS_REF-windows-arm64" >> "$(cygpath -u "$GITHUB_ENV")"
+
+      - name: Package and upload
+        shell: bash
+        run: |
+          set -euxo pipefail
+          (cd s && 7z a "../$NAME.zip" . >/dev/null)
+          gh release upload "$TAG" "$NAME.zip" --clobber
