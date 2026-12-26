@@ -183,21 +183,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.arch == 'arm64'
-        with:
-          components: llvm-tools
 
-      - name: Reckless (arm64, PGO)
+      - name: Reckless (arm64)
         if: matrix.arch == 'arm64'
         env:
           RUSTFLAGS: "-C target-cpu=generic"   # upstream config defaults to the build machine's CPU
         run: |
           set -euxo pipefail
-          cargo install cargo-pgo --locked
           git clone --depth 1 --branch "$RECKLESS_REF" https://github.com/codedeliveryservice/Reckless.git reckless
           cd reckless
-          cargo pgo run -- bench
-          cargo pgo optimize
-          bin=target/aarch64-unknown-linux-gnu/release/reckless
+          cargo build --release
+          bin=target/release/reckless
           printf 'uci\nquit\n' | $bin | grep uciok
           mkdir s && cp $bin LICENSE s/
           tar -C s -czf "../out/reckless-$RECKLESS_REF-linux-arm64.tar.gz" .
@@ -259,22 +255,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.arch == 'x86_64'
-        with:
-          components: llvm-tools
 
-      - name: Reckless (Intel, AVX2, PGO)
+      - name: Reckless (Intel, AVX2)
         if: matrix.arch == 'x86_64'
         env:
           # without AVX2 Reckless falls back to scalar NNUE, which is very slow
           RUSTFLAGS: "-C target-cpu=x86-64-v3"
         run: |
           set -euxo pipefail
-          cargo install cargo-pgo --locked
           git clone --depth 1 --branch "$RECKLESS_REF" https://github.com/codedeliveryservice/Reckless.git reckless
           cd reckless
-          cargo pgo run -- bench
-          cargo pgo optimize
-          bin=target/x86_64-apple-darwin/release/reckless
+          cargo build --release
+          bin=target/release/reckless
           printf 'uci\nquit\n' | $bin | grep uciok
           mkdir s && cp $bin LICENSE s/
           tar -C s -czf "../out/reckless-$RECKLESS_REF-macos-x86_64-avx2.tar.gz" .
